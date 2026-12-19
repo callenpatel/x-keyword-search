@@ -2,6 +2,7 @@
 
 No UI and no secrets in this file. Credentials come from the environment
 (or Streamlit secrets, which are loaded into the environment by streamlit_app.py).
+Set SORSA_API_KEY to read public Lists with Sorsa instead of TWITTERAPI_IO_KEY.
 """
 
 from __future__ import annotations
@@ -112,7 +113,7 @@ def _api_get(path: str, params: dict) -> dict:
     key = api_key()
     if not key:
         raise PageProblem(
-            "No API key is configured for this app. Set TWITTERAPI_IO_KEY in the app's secrets."
+            "No API key is configured for this app. Set SORSA_API_KEY or TWITTERAPI_IO_KEY in the app's secrets."
         )
     url = f"{API_BASE}{path}?" + urllib.parse.urlencode({k: v for k, v in params.items() if v})
     req = urllib.request.Request(url, headers={"X-API-Key": key, "Accept": "application/json"})
@@ -138,6 +139,33 @@ def _api_get(path: str, params: dict) -> dict:
         raise PageProblem(f"The API returned an error (HTTP {e.code}). {body}")
     except urllib.error.URLError as e:
         raise PageProblem(f"Could not reach the API ({e.reason}). Try again in a moment.")
+
+
+def _sorsa_list_page(list_id: str, cursor: str, key: str) -> dict:
+    """Read one metered page of a public List. Keep credentials local to this request."""
+    params = {"list_id": list_id}
+    if cursor:
+        params["next_cursor"] = cursor
+    url = "https://api.sorsa.io/v3/list-tweets?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    req.add_unredirected_header("ApiKey", key)
+    try:
+        with urllib.request.urlopen(req, timeout=45) as response:
+            data = json.load(response)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise PageProblem("Check SORSA_API_KEY in the app's secrets.") from exc
+        raise PageProblem(f"Sorsa could not read this List (HTTP {exc.code}).") from exc
+    except (OSError, ValueError) as exc:
+        raise PageProblem("Could not read a response from Sorsa. Try again later.") from exc
+
+    tweets = data.get("tweets") if isinstance(data, dict) else None
+    if not isinstance(tweets, list) or not all(isinstance(t, dict) for t in tweets):
+        raise PageProblem("Sorsa returned an unexpected List format.")
+    cursor = data.get("next_cursor") or ""
+    if not isinstance(cursor, str):
+        raise PageProblem("Sorsa returned an invalid List cursor.")
+    return {"tweets": tweets, "has_next_page": bool(tweets and cursor), "next_cursor": cursor}
 
 
 def _parse_time(s: str) -> str:
@@ -171,7 +199,7 @@ def _to_post(t: dict) -> dict | None:
         return None
     author = t.get("author") or t.get("user") or {}
     handle = author.get("userName") or author.get("screen_name") or author.get("username") or ""
-    name = author.get("name") or handle
+    name = author.get("name") or author.get("display_name") or handle
     text = t.get("text") or t.get("full_text") or ""
     quoted = t.get("quoted_tweet") or t.get("quoted_status") or {}
     quoted_text = (quoted.get("text") or quoted.get("full_text") or "") if isinstance(quoted, dict) else ""
@@ -197,9 +225,14 @@ def read_list(list_id: str, status=None, lookback_days: float = 2) -> list[dict]
     page = 0
     reached_old = False
     cursor = ""
+    sorsa_key = _env("SORSA_API_KEY")
+    seen_cursors = set()
     for page in range(MAX_PAGES_PER_CHECK):
         say(f"Reading the List... (page {page + 1})")
-        data = _api_get("/twitter/list/tweets", {"listId": list_id, "cursor": cursor})
+        if sorsa_key:
+            data = _sorsa_list_page(list_id, cursor, sorsa_key)
+        else:
+            data = _api_get("/twitter/list/tweets", {"listId": list_id, "cursor": cursor})
         if isinstance(data, dict) and data.get("status") == "error":
             raise PageProblem(f"The API reported a problem: {data.get('msg') or data.get('message') or data}")
         tweets = data.get("tweets") if isinstance(data, dict) else None
@@ -221,6 +254,9 @@ def read_list(list_id: str, status=None, lookback_days: float = 2) -> list[dict]
         if reached_old or not data.get("has_next_page") or not data.get("next_cursor"):
             break
         cursor = data["next_cursor"]
+        if cursor in seen_cursors:
+            break
+        seen_cursors.add(cursor)
         time.sleep(1)
     if not posts and page == 0 and not reached_old:
         raise PageProblem(
